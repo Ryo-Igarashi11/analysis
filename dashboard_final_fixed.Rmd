@@ -1,0 +1,332 @@
+---
+title: "気象データと水害データのインタラクティブダッシュボード"
+output:
+  flexdashboard::flex_dashboard:
+    orientation: columns
+    vertical_layout: fill
+runtime: shiny
+---
+
+```{r setup, include=FALSE}
+# パッケージ読み込み
+tools <- c("shiny","shinydashboard","readxl","dplyr","ggplot2","lubridate",
+           "scales","patchwork","purrr","gridExtra","ggcorrplot","plotly",
+           "leaflet","sf","forecast","memoise","tibble","geodata","rlang")
+lapply(tools, library, character.only=TRUE)
+# CSS: 横スクロール対応
+cat("<style>.scroll-plot-container{overflow-x:auto;white-space:nowrap;width:100%;padding-bottom:10px;}</style>\n")
+# 都道府県名マッピング
+global_name_map <- tribble(
+  ~pref_jp_short, ~pref_en,
+  "北海道",       "Hokkaido",
+  "青森",         "Aomori",
+  "岩手",         "Iwate",
+  "宮城",         "Miyagi",
+  "山形",         "Yamagata",
+  "福島",         "Fukushima",
+  "秋田",         "Akita",
+  "茨城",         "Ibaraki",
+  "栃木",         "Tochigi",
+  "群馬",         "Gunma",
+  "埼玉",         "Saitama",
+  "千葉",         "Chiba",
+  "東京",         "Tokyo",
+  "神奈川",       "Kanagawa",
+  "新潟",         "Niigata",
+  "富山",         "Toyama",
+  "石川",         "Ishikawa",
+  "福井",         "Fukui",
+  "山梨",         "Yamanashi",
+  "長野",         "Nagano",
+  "岐阜",         "Gifu",
+  "静岡",         "Shizuoka",
+  "愛知",         "Aichi",
+  "三重",         "Mie",
+  "滋賀",         "Shiga",
+  "大阪",         "Osaka",
+  "京都",         "Kyoto",
+  "兵庫",         "Hyōgo",
+  "奈良",         "Nara",
+  "和歌山",       "Wakayama",
+  "鳥取",         "Tottori",
+  "島根",         "Shimane",
+  "岡山",         "Okayama",
+  "広島",         "Hiroshima",
+  "山口",         "Yamaguchi",
+  "徳島",         "Tokushima",
+  "愛媛",         "Ehime",
+  "香川",         "Kagawa",
+  "高知",         "Kochi",
+  "福岡",         "Fukuoka",
+  "佐賀",         "Saga",
+  "長崎",         "Nagasaki",
+  "熊本",         "Kumamoto",
+  "大分",         "Oita",
+  "宮崎",         "Miyazaki",
+  "鹿児島",       "Kagoshima",
+  "沖縄",         "Okinawa"
+)
+
+# ファイルパス
+daily_weather_file <- "daily_weather_prefecture_2013_2022.xlsx"
+water_damage_file  <- "water_damage_prefecture_2013_2022.xlsx"
+# データ読み込み関数
+def_read_weather <- function(sheet) {
+  df <- read_excel(daily_weather_file, sheet=sheet, skip=4, .name_repair="unique")
+  df <- df %>% rename(日付=1) %>% mutate(都道府県=sheet, 日付=as.Date(日付), 年=year(日付)) %>%
+    mutate(across(contains("平均気温"), ~ as.numeric(gsub("[^0-9.-]","", gsub("−","-", .)))))
+  df
+}
+def_read_damage <- function(sheet) {
+  df <- read_excel(water_damage_file, sheet=sheet, skip=2, .name_repair="unique") %>%
+    rename(都道府県=1) %>% mutate(年=as.integer(sheet))
+  df$都道府県 <- gsub("　","", df$都道府県)
+  df
+}
+memo_read_weather <- memoise(def_read_weather)
+memo_read_damage  <- memoise(def_read_damage)
+# データ結合
+df_weather <- map_dfr(excel_sheets(daily_weather_file), memo_read_weather)
+df_damage  <- map_dfr(excel_sheets(water_damage_file), memo_read_damage)
+# サマリー
+temp_col <- grep("平均気温", names(df_weather), value=TRUE)[1]
+rain_col <- grep("降水量", names(df_weather), value=TRUE)[1]
+weather_summary <- df_weather %>%
+  mutate(降水量=as.numeric(gsub("[^0-9.-]","", .data[[rain_col]]))) %>%
+  group_by(都道府県, 年) %>% summarise(
+    年平均気温=mean(.data[[temp_col]],na.rm=TRUE),
+    年降水量合計=sum(降水量,na.rm=TRUE),
+    .groups="drop"
+  )
+# 結合
+df_joined <- left_join(df_damage, weather_summary, by=c("都道府県","年"))
+damage_col <- grep("^被害額", names(df_joined), value=TRUE)[1]
+# シェイプ取得
+dir.create("data", showWarnings=FALSE)
+jp_gadm <- geodata::gadm(country="JPN", level=1, path="data")
+japan_pref_shape <- st_as_sf(jp_gadm) %>% rename(pref_en=NAME_1) %>%
+  mutate(pref_en = ifelse(pref_en=="Naoasaki","Nagasaki",pref_en)) %>%
+  left_join(global_name_map, by="pref_en")
+# クラスタ用データ
+df_cluster <- df_joined %>% mutate(pref_jp_short=都道府県)
+# 47都道府県のリストのみ抽出
+prefecture_list <- global_name_map$pref_jp_short
+# ダメージ変数シンボル化
+dmg_var <- sym(damage_col)
+```
+
+## 左サイドバー {data-width=200}
+
+```{r}
+selectInput("pref", "都道府県",
+            choices=c("全国", sort(global_name_map$pref_jp_short)),
+            selected="全国", multiple=TRUE,
+            selectize=FALSE, size=10)
+sliderInput("year", "年の範囲",
+            min=2013, max=2022,
+            value=c(2013,2022), sep="")
+numericInput("numClusters", "クラスタ数",
+             value=3, min=2, max=10)
+checkboxInput("logScale", "被害額を対数スケール", FALSE)
+checkboxGroupInput("multiPlots", "表示項目",
+                   choices=c(
+                     "気温 vs 被害額" = "temp_damage",
+                     "降水量 vs 被害額" = "rain_damage",
+                     "脆弱性スコア"     = "vulnerability",
+                     "年間平均気温推移" = "temp_trend",
+                     "年間降水量推移"   = "rain_trend",
+                     "年間被害額推移"   = "damage_trend",
+                     "降水量と被害額の相関係数" = "corr_coef"
+                   ),
+                   selected="temp_damage")
+downloadButton("downloadData", "CSVダウンロード", style="height:50px; width:250px; font-size:16px;")
+```
+
+## 右メイン {data-width=800}
+
+```{r}
+div(style="height:100%; overflow-y:auto;",
+  fluidRow(
+    column(6, plotlyOutput("corrHeatmap", height="350px")),
+    column(6, plotOutput("tsForecast", height="350px"))
+  ),
+  fluidRow(
+    column(6, plotOutput("multiPlot1", height="600px", width="100%"),
+           downloadButton("downloadMulti1", "Download PNG", style="margin-top:8px;")),
+    column(6, plotOutput("multiPlot2", height="600px", width="100%"),
+           downloadButton("downloadMulti2", "Download PNG", style="margin-top:8px;"))
+  ),
+  fluidRow(
+    column(12, leafletOutput("clusterMap", height="500px"))
+  )
+)
+```
+
+```{r server, include=FALSE}
+# 相関ヒートマップ
+output$corrHeatmap <- renderPlotly({
+  req(input$year, input$pref)
+  df_corr <- df_joined %>% select(年平均気温, 年降水量合計, !!dmg_var) %>% na.omit()
+  ggplotly(ggcorrplot(cor(df_corr), lab=TRUE))
+})
+# クラスタ地図 (平均被害額)
+output$clusterMap <- renderLeaflet({
+  req(input$year)
+  df_mat <- df_cluster %>%
+    filter(年>=input$year[1], 年<=input$year[2]) %>%
+    group_by(pref_jp_short) %>% summarise(avg_dmg=mean(!!dmg_var,na.rm=TRUE),.groups="drop")
+  if(nrow(df_mat)==0) return(NULL)
+  shp <- japan_pref_shape %>% left_join(df_mat, by="pref_jp_short")
+  pal <- colorNumeric("YlOrRd", domain=shp$avg_dmg, na.color="transparent")
+  leaflet(shp) %>% addProviderTiles(providers$CartoDB.Positron) %>% addPolygons(
+    fillColor=~pal(avg_dmg), fillOpacity=0.8, color="#444444", weight=1,
+    label=~paste0(pref_jp_short,": ",scales::comma(avg_dmg)),
+    labelOptions=labelOptions(direction="auto")
+  ) %>% addLegend("bottomright", pal=pal, values=~avg_dmg, title="平均被害額")
+})
+# 時系列予測
+output$tsForecast <- renderPlot({
+  req(input$year, input$pref)
+  sel <- if("全国"%in%input$pref) df_joined else filter(df_joined, 都道府県==input$pref[1])
+  ts_dmg <- ts(pull(sel, !!dmg_var), start=min(sel$年), freq=1)
+  fit <- auto.arima(ts_dmg)
+  fc <- forecast(fit, h=3)
+  forecast::autoplot(fc, ylab = "被害額（百万円）") +
+    scale_y_continuous(labels = comma) +
+    labs(title="被害額予測") +
+    scale_x_continuous(breaks = seq(min(sel$年), max(sel$年) + 3, 1)) + theme_minimal(base_size=14) + theme(plot.margin=margin(5,5,5,5))
+}, height=350)
+
+# 複数プロット
+# Reactiveでフィルタ済データ取得
+plots_reactive <- reactive({
+  req(input$year, input$pref, input$multiPlots)
+  # データ抽出
+  data <- df_joined %>%
+    filter(
+      年 >= input$year[1], 年 <= input$year[2],
+      if ("全国" %in% input$pref) 都道府県 %in% prefecture_list else 都道府県 %in% input$pref
+    )
+  out <- list()
+  # (1) 気温 vs 被害額
+  if ("temp_damage" %in% input$multiPlots) {
+    out[[length(out) + 1]] <- ggplot(data, aes(x = 年平均気温, y = !!dmg_var, color = 都道府県)) +
+      geom_point(alpha = 0.6) + geom_smooth(method = "lm", se = FALSE) +
+      labs(title = "気温 vs 被害額", y = "被害額（百万円）") +
+      theme_minimal(base_size = 14) +
+      (if (input$logScale) scale_y_log10(labels = comma) else scale_y_continuous(labels = comma))
+  }
+  # (2) 降水量 vs 被害額
+  if ("rain_damage" %in% input$multiPlots) {
+    out[[length(out) + 1]] <- ggplot(data, aes(x = 年降水量合計, y = !!dmg_var, color = 都道府県)) +
+      geom_point(alpha = 0.6) + geom_smooth(method = "lm", se = FALSE) +
+      labs(title = "降水量 vs 被害額", y = "被害額（百万円）") +
+      theme_minimal(base_size = 14) +
+      (if (input$logScale) scale_y_log10(labels = comma) else scale_y_continuous(labels = comma))
+  }
+  # (3) 脆弱性スコア
+  if ("vulnerability" %in% input$multiPlots) {
+    df_score <- data %>% filter(年降水量合計 > 0) %>% mutate(スコア = !!dmg_var / 年降水量合計)
+    out[[length(out) + 1]] <- ggplot(df_score, aes(x = 年, y = スコア, color = 都道府県)) +
+      geom_line(size = 1) + geom_point(size = 2) +
+      labs(title = "脆弱性スコア推移") +
+      scale_x_continuous(breaks = seq(input$year[1], input$year[2], 1)) +
+      theme_minimal(base_size = 14)
+  }
+  # (4) 年間平均気温推移
+  if ("temp_trend" %in% input$multiPlots) {
+    out[[length(out) + 1]] <- ggplot(data, aes(x = 年, y = 年平均気温, color = 都道府県)) +
+      geom_line(size = 1) + labs(title = "年間平均気温推移") +
+      scale_x_continuous(breaks = seq(input$year[1], input$year[2], 1)) +
+      theme_minimal(base_size = 14)
+  }
+  # (5) 年間降水量推移
+  if ("rain_trend" %in% input$multiPlots) {
+    out[[length(out) + 1]] <- ggplot(data, aes(x = 年, y = 年降水量合計, color = 都道府県)) +
+      geom_line(size = 1) + labs(title = "年間降水量推移") +
+      scale_x_continuous(breaks = seq(input$year[1], input$year[2], 1)) +
+      theme_minimal(base_size = 14)
+  }
+  # (6) 年間被害額推移
+  if ("damage_trend" %in% input$multiPlots) {
+    out[[length(out) + 1]] <- ggplot(data, aes(x = 年, y = !!dmg_var, color = 都道府県)) +
+      geom_line(size = 1) + labs(title = "年間被害額推移", y = "被害額（百万円）") +
+      scale_y_continuous(labels = comma) +
+      scale_x_continuous(breaks = seq(input$year[1], input$year[2], 1)) +
+      theme_minimal(base_size = 14)
+  }
+  # (7) 降水量と被害額の相関係数推移（都道府県別）
+  if ("corr_coef" %in% input$multiPlots) {
+    # 都道府県別相関係数
+    pref_corr <- data %>%
+      group_by(都道府県) %>%
+      summarise(相関 = cor(年降水量合計, !!dmg_var, use = "complete.obs"), .groups = "drop")
+    out[[length(out) + 1]] <- ggplot(pref_corr, aes(x = reorder(都道府県, 相関), y = 相関)) +
+      geom_col() + coord_flip() +
+      labs(title = "降水量と被害額の相関係数", x = "都道府県", y = "相関係数") +
+      theme_minimal(base_size = 14)
+  }
+  out
+})
+
+# プロット出力: 選択順に交互に1/2列へ割り当て
+observe({
+  plots <- plots_reactive()
+  # show1_list, show2_listを順番に振り分け
+  show1_list <- list()
+  show2_list <- list()
+  for (i in seq_along(plots)) {
+    if (i %% 2 == 1) {
+      show1_list[[length(show1_list) + 1]] <- plots[[i]]
+    } else {
+      show2_list[[length(show2_list) + 1]] <- plots[[i]]
+    }
+  }
+  # multiPlot1
+  output$multiPlot1 <- renderPlot({
+    req(length(show1_list) > 0)
+    wrap_plots(show1_list, ncol = 1) +
+      plot_annotation(theme = theme(plot.margin = margin(10, 10, 10, 10)))
+  }, height = 600)
+  # multiPlot2
+  output$multiPlot2 <- renderPlot({
+    req(length(show2_list) > 0)
+    wrap_plots(show2_list, ncol = 1) +
+      plot_annotation(theme = theme(plot.margin = margin(10, 10, 10, 10)))
+  }, height = 600)
+})
+
+# ----- PNG ダウンロードハンドラ -----
+# 1列目のダウンロード
+output$downloadMulti1 <- downloadHandler(
+  filename = function() {
+    paste0("multiPlot1_", Sys.Date(), ".png")
+  },
+  content = function(file) {
+    plots <- plots_reactive()
+    show1 <- plots[seq_len(min(2, length(plots)))]
+    p <- wrap_plots(show1, ncol = 1) +
+      plot_annotation(theme = theme(plot.margin = margin(10,10,10,10)))
+    ggsave(file, plot = p, device = "png", width = 8, height = 10, dpi = 150)
+  }
+)
+
+# 2列目のダウンロード
+output$downloadMulti2 <- downloadHandler(
+  filename = function() {
+    paste0("multiPlot2_", Sys.Date(), ".png")
+  },
+  content = function(file) {
+    plots <- plots_reactive()
+    show2 <- if(length(plots) > 2) plots[3:length(plots)] else list()
+    if(length(show2) == 0) {
+      png(file, width = 800, height = 1000); dev.off()
+    } else {
+      p <- wrap_plots(show2, ncol = 1) +
+        plot_annotation(theme = theme(plot.margin = margin(10,10,10,10)))
+      ggsave(file, plot = p, device = "png", width = 8, height = 10, dpi = 150)
+    }
+  }
+)
+
+```
